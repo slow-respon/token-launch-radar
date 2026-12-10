@@ -287,3 +287,34 @@ tbody tr[data-selected="true"] { background: #152a24; }
 @media (max-width: 900px) {
   .dos-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Category Explorer: one category, read end to end. */
+.explorer { margin: 0 0 var(--s5); }
+.explorer > h2 { margin: var(--s3) 0 var(--s1); }
+.explorer > .sub { max-width: 72ch; }
+.explorer h3 { margin: var(--s5) 0 var(--s1); }
+.explorer > .note { margin-top: var(--s4); }
+.ex-back { margin-bottom: var(--s1); }
+.ex-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); margin-top: var(--s4); }
+.ex-facts .fact { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-panel); padding: var(--s3) var(--s4); }
+.ex-bars { display: grid; gap: var(--s1); margin-top: var(--s3); }
+.ex-bar-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(120px, 2fr) auto; gap: var(--s3); align-items: center; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-control); padding: var(--s2) var(--s3); cursor: pointer; }
+.ex-bar-row:hover, .ex-bar-row:focus-visible { border-color: var(--accent); }
+.ex-bar-rank { color: var(--gold); font-size: 12px; }
+.ex-bar-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-bar-track { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.ex-bar-track i { display: block; height: 100%; background: var(--accent); }
+.ex-bar-val { font-size: 13px; color: var(--accent); }
+.ex-wrap { max-height: 520px; overflow-y: auto; }
+.ex-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ex-table th, .ex-table td { padding: 8px var(--s3); border-bottom: 1px solid var(--border); text-align: left; }
+.ex-table td.num, .ex-table th.num { text-align: right; }
+.ex-table tbody tr { cursor: pointer; }
+.ex-table tbody tr:hover { background: var(--surface-2); }
+.cat-link { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.cat-link:hover { color: var(--ink); }
+@media (max-width: 900px) {
+  .ex-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ex-bar-row { grid-template-columns: 36px minmax(0, 1fr) auto; }
+  .ex-bar-track { display: none; }
+}

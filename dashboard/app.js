@@ -14,7 +14,7 @@
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, hiConf: false, bvSort: 'perDollar', bvDir: -1, bvAll: false };
+  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, hiConf: false, bvSort: 'perDollar', bvDir: -1, bvAll: false, explorer: null, exSort: 'implied', exDir: -1 };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -365,6 +365,7 @@
           ])
         )
       ));
+      section.appendChild(el('button', { class: 'button', type: 'button', text: 'Open ' + ctx.category + ' in Category Explorer', onclick: function () { openExplorer(ctx.category); } }));
     }
     section.appendChild(el('h4', { text: 'Peers in ' + (row.category || 'Other') + ' — where it sits' }));
     section.appendChild(el('p', { class: 'sub', text: peers.total + ' pre-token protocol' + (peers.total === 1 ? '' : 's') + ' in this category on the board, strongest first.' }));
@@ -494,7 +495,7 @@
         onclick: function () { openDetail(r.slug); },
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
       },
-        el('td', { text: c }),
+        el('td', null, el('button', { class: 'cat-link', type: 'button', onclick: function (e) { e.stopPropagation(); openExplorer(c); }, onkeydown: function (e) { e.stopPropagation(); } }, c)),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
           el('span', { class: 'sub', text: 'rank #' + r.rank + ' · ' + fmtUsd(best.total) + ' category total' })
@@ -571,6 +572,219 @@
           )
         )
       )
+    );
+  }
+
+  // ---- Category Explorer: one category, read end to end ----
+  // Clicking any category name or badge opens a dedicated view for that
+  // category: its aggregate numbers, every protocol in it as bars, and the
+  // full sortable table. Every number is the board's own data, read one
+  // category at a time — the explorer adds no new data, it reads the data
+  // the board already carries, one category at a time.
+  function categoryRows(cat) {
+    return DATA.rows.filter(function (r) { return (r.category || 'Other') === cat; });
+  }
+  function medianOf(values) {
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    if (sorted.length === 0) return null;
+    var mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2 === 1) return sorted[mid];
+    return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+  }
+  // The category's aggregates, all computed from its own rows: how many
+  // protocols, the total implied value and its share of the board, the
+  // median confidence, the best per-dollar farm, the confidence spread, the
+  // widest peer range in it, and the multiple that prices it.
+  function categoryStats(cat) {
+    var list = categoryRows(cat);
+    var total = totalImplied(list);
+    var boardTotal = totalImplied(DATA.rows);
+    var best = null;
+    var bestPd = -1;
+    var hi = 0, mid = 0, low = 0;
+    var widest = null;
+    var widestSpread = 1;
+    list.forEach(function (r) {
+      var pd = perDollar(r);
+      if (pd > bestPd) { bestPd = pd; best = r; }
+      if (r.confidence >= 90) hi++;
+      else if (r.confidence >= 75) mid++;
+      else low++;
+      var spread = r.implied_low_usd > 0 ? r.implied_high_usd / r.implied_low_usd : 1;
+      if (spread > widestSpread) { widestSpread = spread; widest = r; }
+    });
+    var mult = null;
+    (DATA.multiples || []).forEach(function (m) { if (m.category === cat) mult = m; });
+    var totalTvl = 0, totalCapital = 0, totalGas = 0, totalCost = 0;
+    list.forEach(function (r) {
+      totalTvl += r.tvl_usd;
+      if (r.farm_budget) { totalCapital += r.farm_budget.capital_usd; totalGas += r.farm_budget.gas_usd; totalCost += r.farm_budget.total_usd; }
+    });
+    return {
+      category: cat,
+      count: list.length,
+      total: total,
+      share: boardTotal > 0 ? total / boardTotal : 0,
+      medianConf: medianOf(list.map(function (r) { return r.confidence; })),
+      best: best,
+      bestPd: bestPd,
+      hiConf: hi,
+      midConf: mid,
+      lowConf: low,
+      widest: widest,
+      widestSpread: widestSpread,
+      multiple: mult,
+      totalTvl: totalTvl,
+      totalCapital: totalCapital,
+      totalGas: totalGas,
+      totalCost: totalCost,
+      categoryPerDollar: totalCost > 0 ? total / totalCost : 0
+    };
+  }
+  function openExplorer(cat) {
+    if (typeof dialog !== 'undefined' && dialog.open) dialog.close();
+    state.selected = null;
+    state.explorer = cat;
+    state.exSort = 'implied';
+    state.exDir = -1;
+    writeHash();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function closeExplorer() {
+    state.explorer = null;
+    writeHash();
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  // Implied value per protocol, as bars: the shape of the category at a
+  // glance — whether one protocol dominates it or the value is spread out.
+  // Bars are scaled to the strongest protocol in the category, and selecting
+  // one opens its dossier, exactly like a row of the board table.
+  function explorerBars(cat) {
+    var list = categoryRows(cat).slice().sort(function (a, b) { return b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0); });
+    var max = list.length ? list[0].implied_value_usd : 1;
+    return el('div', { class: 'ex-bars' }, list.map(function (r) {
+      return el('div', {
+        class: 'ex-bar-row', tabindex: '0', role: 'button',
+        'aria-label': r.name + ', implied value ' + fmtUsd(r.implied_value_usd),
+        onclick: function () { openDetail(r.slug); },
+        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
+      },
+        el('span', { class: 'ex-bar-rank num', text: '#' + r.rank }),
+        el('span', { class: 'ex-bar-name', text: r.name }),
+        el('span', { class: 'ex-bar-track', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
+        el('span', { class: 'ex-bar-val num', text: fmtUsd(r.implied_value_usd) })
+      );
+    }));
+  }
+  function exSortHeader(key, label) {
+    return el('th', { scope: 'col', class: 'num' },
+      el('button', { type: 'button', onclick: function () { if (state.exSort === key) state.exDir = -state.exDir; else { state.exSort = key; state.exDir = -1; } render(); } },
+        label,
+        state.exSort === key ? el('span', { 'aria-hidden': 'true', text: state.exDir < 0 ? ' v' : ' ^' }) : null
+      )
+    );
+  }
+  function explorerRows(cat) {
+    var key = state.exSort;
+    return categoryRows(cat).slice().sort(function (a, b) {
+      var av, bv;
+      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
+      else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
+      else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
+      else if (key === 'multiple') { av = a.base_multiple; bv = b.base_multiple; }
+      else if (key === 'confidence') { av = a.confidence; bv = b.confidence; }
+      else if (key === 'perDollar') { av = perDollar(a); bv = perDollar(b); }
+      else { av = a.implied_value_usd; bv = b.implied_value_usd; }
+      if (av < bv) return -state.exDir;
+      if (av > bv) return state.exDir;
+      return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+    });
+  }
+  function explorerTable(cat) {
+    var list = explorerRows(cat);
+    var tbody = el('tbody');
+    list.forEach(function (r) {
+      var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
+      var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
+      tbody.appendChild(el('tr', {
+        tabindex: '0',
+        onclick: function () { openDetail(r.slug); },
+        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
+      },
+        el('td', { class: 'num', text: String(r.rank) }),
+        el('td', null, el('div', { class: 'name' },
+          el('b', { text: r.name }),
+          el('span', { class: 'sub', text: (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') + ' · ' + fmtAge(r.age_days) })
+        )),
+        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
+        el('td', { class: 'num ' + growthClass, text: growth }),
+        el('td', { class: 'num', text: fmtMult(r.base_multiple) }),
+        el('td', { class: 'num', text: String(r.confidence) }),
+        el('td', { class: 'num', text: fmtUsd(r.implied_value_usd) }),
+        el('td', { class: 'num' }, el('b', { text: fmtUsd(perDollar(r)) + ' / $1' }))
+      ));
+    });
+    return el('div', { class: 'panel' },
+      el('div', { class: 'table-wrap ex-wrap' },
+        el('table', { class: 'ex-table' },
+          el('caption', { class: 'sub', text: 'All ' + list.length + ' pre-token protocols in ' + cat + ', strongest implied value first. Select a row for its dossier.' }),
+          el('thead', null, el('tr', null,
+            exSortHeader('implied', 'Rank'),
+            exSortHeader('name', 'Protocol'),
+            exSortHeader('tvl', 'TVL'),
+            exSortHeader('growth', '7d'),
+            exSortHeader('multiple', 'Multiple'),
+            exSortHeader('confidence', 'Conf.'),
+            exSortHeader('implied', 'Implied value'),
+            exSortHeader('perDollar', 'Per $1 farmed')
+          )),
+          tbody
+        )
+      )
+    );
+  }
+  // The explorer itself: back to the board, the aggregates, the bars and
+  // the full table — one category, read end to end.
+  function explorerSection(cat) {
+    var stats = categoryStats(cat);
+    var mult = stats.multiple;
+    var top = categoryRows(cat).slice().sort(function (a, b) { return a.rank - b.rank; })[0];
+    return el('section', { class: 'explorer' },
+      el('button', { class: 'button ex-back', type: 'button', text: '← Back to board', onclick: function () { closeExplorer(); } }),
+      el('h2', { text: cat + ' — Category Explorer' }),
+      el('p', { class: 'sub', text: stats.count + ' pre-token protocol' + (stats.count === 1 ? '' : 's') + ' in this category, ' + Math.round(stats.share * 100) + '% of the board’s total implied value. Every number here is the board’s own data, read one category at a time.' }),
+      el('div', { class: 'ex-facts' },
+        el('div', { class: 'fact' }, el('span', { text: 'Protocols' }), el('b', { text: String(stats.count) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Total implied value' }), el('b', { text: fmtUsd(stats.total) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Median confidence' }), el('b', { text: (stats.medianConf === null ? 'n/a' : stats.medianConf + ' / 100') })),
+        el('div', { class: 'fact' }, el('span', { text: 'Best value in category' }), el('b', { text: stats.best ? fmtUsd(stats.bestPd) + ' / $1' : 'n/a' })),
+        el('div', { class: 'fact' }, el('span', { text: 'Category multiple' }), el('b', { text: mult ? fmtMult(mult.multiple) + ' · ' + mult.sample + (mult.sample === 1 ? ' live peer' : ' live peers') : 'n/a' })),
+        el('div', { class: 'fact' }, el('span', { text: 'Share of board total' }), el('b', { text: Math.round(stats.share * 100) + '%' }))
+      ),
+      el('p', { class: 'sub', text: (stats.best ? 'Best value is ' + stats.best.name + ' at ' + fmtUsd(stats.bestPd) + ' implied per $1 farmed. ' : '') + 'Confidence runs ' + stats.hiConf + ' at 90 or above, ' + stats.midConf + ' between 75 and 89, and ' + stats.lowConf + ' below 75' + (stats.widest ? ' — the widest peer range is ' + stats.widest.name + ' at ' + stats.widestSpread.toFixed(1) + 'x.' : '.') }),
+      el('h3', { text: 'Farming this category — what the whole category costs' }),
+      el('p', { class: 'sub', text: 'Farming every protocol in the category, one position each, at the plan’s own sizes. The category total is the sum of the farm budgets, not a bulk discount — each farm is its own wallet, its own steps, its own hold.' }),
+      el('div', { class: 'table-wrap' },
+        el('table', { class: 'dos-table' },
+          el('tbody', null, [
+            el('tr', null, el('td', { text: 'Total TVL in category' }), el('td', { class: 'num', text: fmtUsd(stats.totalTvl) }), el('td', { class: 'sub', text: 'value locked across its ' + stats.count + ' protocols' })),
+            el('tr', null, el('td', { text: 'Total capital to farm it all' }), el('td', { class: 'num', text: '$' + stats.totalCapital }), el('td', { class: 'sub', text: 'the plan’s capital, one farm each' })),
+            el('tr', null, el('td', { text: 'Total gas, all farms' }), el('td', { class: 'num', text: '≈ $' + stats.totalGas }), el('td', { class: 'sub', text: 'every step of every farm, at the plan’s own gas' })),
+            el('tr', null, el('td', { text: 'Total to farm the category' }), el('td', { class: 'num', text: '≈ $' + stats.totalCost }), el('td', { class: 'sub', text: 'capital plus gas, the whole category' })),
+            el('tr', null, el('td', { text: 'Implied per $1, whole category' }), el('td', { class: 'num', text: fmtUsd(stats.categoryPerDollar) + ' / $1' }), el('td', { class: 'sub', text: 'the category total divided by the category farm total' }))
+          ])
+        )
+      ),
+      el('p', { class: 'sub', text: 'A category is not a basket: the farms are separate positions, each with its own risk factors and its own hold. Farm the best rows first, not the whole list at once.' }),
+      el('h3', { text: 'Implied value per protocol — the shape of the category' }),
+      el('p', { class: 'sub', text: 'Bars are scaled to the strongest protocol in this category' + (top ? ', ' + top.name + ' at ' + fmtUsd(top.implied_value_usd) + '.' : '.') + ' A category where one bar dwarfs the rest is priced by one name; a flat row of bars is priced by the crowd. Select a bar for its dossier.' }),
+      explorerBars(cat),
+      el('h3', { text: 'All protocols in ' + cat }),
+      explorerTable(cat),
+      el('p', { class: 'note', text: 'The explorer adds no new data: the aggregates, the bars and the table are the same rows, the same multiples and the same farm budgets the board already carries, read one category at a time. Select a row for its dossier.' })
     );
   }
 
@@ -695,12 +909,14 @@
     if (params.get('q')) state.q = params.get('q');
     if (params.get('p')) state.selected = params.get('p');
     if (params.get('category')) state.category = params.get('category');
+    if (params.get('explorer')) state.explorer = params.get('explorer');
     if (params.get('tab') === 'live') state.tab = 'live';
   }
   function writeHash() {
     var params = new URLSearchParams();
     if (state.q) params.set('q', state.q);
     if (state.category !== 'all') params.set('category', state.category);
+    if (state.explorer) params.set('explorer', state.explorer);
     if (state.tab === 'live') params.set('tab', 'live');
     if (state.selected) params.set('p', state.selected);
     var next = params.toString();
@@ -808,8 +1024,8 @@
     return el('div', { class: 'cats' }, cats.map(function (c) {
       return el('button', {
         class: 'cat-chip', type: 'button',
-        'aria-pressed': state.category === c ? 'true' : 'false',
-        onclick: function () { state.category = state.category === c ? 'all' : c; writeHash(); render(); }
+        'aria-pressed': state.explorer === c ? 'true' : 'false',
+        onclick: function () { openExplorer(c); }
       }, c + ' ', el('b', { text: fmtUsd(top[c]) }));
     }));
   }
@@ -868,7 +1084,10 @@
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
+          el('span', { class: 'sub' },
+            el('button', { class: 'cat-link', type: 'button', onclick: function (e) { e.stopPropagation(); openExplorer(r.category || 'Other'); }, onkeydown: function (e) { e.stopPropagation(); } }, r.category || 'Other'),
+            ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain')
+          )
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num' }, el('div', { class: 'mom' },
@@ -943,7 +1162,7 @@
         ? 'global median — no live peers'
         : 'category median · ' + Math.round((m.shrink || 0) * 100) + '% toward global';
       tbody.appendChild(el('tr', null,
-        el('td', { text: m.category }),
+        el('td', null, el('button', { class: 'cat-link', type: 'button', onclick: function () { openExplorer(m.category); } }, m.category)),
         el('td', { class: 'num', text: fmtMult(m.multiple) }),
         el('td', { class: 'num', text: String(m.sample) }),
         el('td', null, range),
@@ -1000,7 +1219,9 @@
         el('b', { text: 'Sensitivity. ' }),
         'Each sensitivity is the same arithmetic with one input moved — TVL up or down a tenth, the 7-day change at plus or minus ten percent, or the raw category median with no shrink — so it shows which input the value is most exposed to, not a forecast. ',
         el('b', { text: 'Best value. ' }),
-        'The full ranking divides every row’s implied value by its whole farm budget, so a small farm on a big-value protocol is not hidden behind the ranking by absolute value. Best value by category does the same inside each of the six biggest categories by total implied value.'
+        'The full ranking divides every row’s implied value by its whole farm budget, so a small farm on a big-value protocol is not hidden behind the ranking by absolute value. Best value by category does the same inside each of the six biggest categories by total implied value. ',
+        el('b', { text: 'Category Explorer. ' }),
+        'Any category name or badge on the board opens its explorer: the category’s aggregates, every protocol in it as bars, and the full sortable table — the same board data, read one category at a time.'
       )
     );
   }
@@ -1132,17 +1353,21 @@
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
-    shell.appendChild(lede());
-    if (state.tab === 'pre-token') {
-      shell.appendChild(spotlight());
-      shell.appendChild(bestValueTable());
-      shell.appendChild(bestValueByCategory());
-      shell.appendChild(widestRanges());
-      shell.appendChild(catChips());
+    if (state.explorer) {
+      shell.appendChild(explorerSection(state.explorer));
+    } else {
+      shell.appendChild(lede());
+      if (state.tab === 'pre-token') {
+        shell.appendChild(spotlight());
+        shell.appendChild(bestValueTable());
+        shell.appendChild(bestValueByCategory());
+        shell.appendChild(widestRanges());
+        shell.appendChild(catChips());
+      }
+      shell.appendChild(controls());
+      shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     }
-    shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-    if (state.tab === 'pre-token') shell.appendChild(modelPanel());
+    if (state.tab === 'pre-token' || state.explorer) shell.appendChild(modelPanel());
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
