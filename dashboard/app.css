@@ -217,3 +217,73 @@ tbody tr[data-selected="true"] { background: #152a24; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* Protocol Dossier: the whole case for one protocol, in the detail drawer. */
+.dossier h4 { font-size: 14px; font-weight: 650; margin: var(--s4) 0 var(--s2); }
+.dossier h4:first-of-type { margin-top: var(--s3); }
+.verdict { display: grid; gap: var(--s2); }
+.verdict p { color: var(--ink); font-size: 14px; max-width: 68ch; }
+.watch {
+  margin-top: var(--s3); padding: var(--s3) var(--s4);
+  background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-control);
+  color: var(--muted); font-size: 13px;
+}
+.watch b { color: var(--accent); }
+
+/* Risk factors: one row per risk, with a severity dot, the reason, what to do
+   and the number behind it. */
+.risk-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.risk {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: var(--s3); align-items: start;
+  background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-control);
+  padding: var(--s3) var(--s4);
+}
+.risk-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-top: 5px; flex: none; }
+.risk.med .risk-dot { background: var(--gold); }
+.risk.high .risk-dot { background: var(--negative); }
+.risk-body { display: grid; gap: 2px; min-width: 0; }
+.risk-body b { font-weight: 650; font-size: 13px; }
+.risk-body span { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.risk-body .risk-action { color: var(--ink); font-size: 12px; }
+.risk-body .risk-action::before { content: "→ "; color: var(--accent); }
+.risk-fig { font-size: 12px; color: var(--gold); white-space: nowrap; }
+
+/* Dossier tables: sizing, sensitivity, category pricing and peers. */
+.dos-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.dos-table th, .dos-table td { padding: 7px var(--s3); border-bottom: 1px solid var(--border); text-align: left; }
+.dos-table td.num, .dos-table th.num { text-align: right; }
+.dos-table tr[data-selected="true"] { background: #152a24; }
+.dos-table tr[data-selected="true"] td:first-child::before { content: "▸ "; color: var(--accent); }
+.detail-section .dos-table { margin-top: var(--s1); }
+.detail-section > .sub { margin-top: var(--s2); }
+
+/* Best value: the full ranking as a sortable table, scrollable in place. */
+.bv-wrap { max-height: 420px; overflow-y: auto; }
+.bv-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.bv-table th, .bv-table td { padding: 8px var(--s3); border-bottom: 1px solid var(--border); text-align: left; }
+.bv-table td.num, .bv-table th.num { text-align: right; }
+.bv-table tbody tr { cursor: pointer; }
+.bv-table tbody tr:hover { background: var(--surface-2); }
+.bv-table .bv-toggle, .bang > .bv-toggle { margin-top: var(--s3); }
+.bv-table caption { caption-side: top; text-align: left; padding: var(--s3) var(--s4) var(--s2); }
+.bang > .button { margin-top: var(--s3); }
+
+@media (max-width: 900px) {
+  .risk { grid-template-columns: 10px minmax(0, 1fr); }
+  .risk-fig { grid-column: 2; }
+  .bv-wrap { max-height: 320px; }
+}
+
+/* Dossier at a glance: the four numbers a reader checks first. */
+.dos-summary {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2);
+  margin-top: var(--s3); padding: var(--s3) var(--s4);
+  background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-control);
+  font-family: var(--font-num); font-size: 13px;
+}
+.dos-summary div { display: grid; gap: 2px; min-width: 0; }
+.dos-summary span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.dos-summary b { font-weight: 600; overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  .dos-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
