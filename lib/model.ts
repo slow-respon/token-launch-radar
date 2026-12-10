@@ -1,4 +1,4 @@
-// Token Radar model v4 ("radar-4"): comparable multiples, not a flat TVL haircut.
+// Token Radar model v5 ("radar-5"): comparable multiples, not a flat TVL haircut.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a
 // ceiling) plus pre-token protocols below the watchlist floor: the early rows
@@ -15,11 +15,20 @@
 //
 // Implied value follows only from the snapshot's own figures:
 //
-//   multiple(cat) = median(mcap_usd / tvl_usd) over live-token protocols of
-//                   the same category in this same snapshot, clamped to
-//                   [MULTIPLE_MIN, MULTIPLE_MAX]; categories with fewer than
-//                   MIN_SAMPLE live protocols fall back to the global median
-//                   over all live-token protocols (also clamped).
+//   multiple(cat) = (n * median(mcap_usd / tvl_usd) over live-token protocols
+//                   of the same category + SHRINK_K * global median) / (n +
+//                   SHRINK_K), clamped to [MULTIPLE_MIN, MULTIPLE_MAX].
+//                   The category median is shrunk toward the global median,
+//                   so a category with no live peers is priced on the global
+//                   median, one with SHRINK_K peers half on its own median
+//                   and half on the global one, and one with many peers
+//                   almost entirely on its own. No cliff at any peer count:
+//                   the old binary fallback (a category with 2 peers priced
+//                   exactly like one with 0) is gone.
+//   range         = the same blend applied to the category's p25 and p75
+//                   peer ratios (toward the global p25 and p75), so every
+//                   row carries an implied-value range beside its point
+//                   estimate: the spread the comparables actually support.
 //   growth        = clamp(change_7d, GROWTH_FLOOR, GROWTH_CAP) per cent
 //   growthMult    = 1 + (growth / 100) * (growth >= 0 ? MOMENTUM_UP : MOMENTUM_DOWN)
 //                   — momentum is asymmetric: a falling TVL discounts harder
@@ -28,16 +37,24 @@
 //   maturity      = MATURITY_FLOOR + min(age_days, MATURITY_DAYS)
 //                   / MATURITY_DAYS * MATURITY_RANGE
 //                   (age_days unknown: UNKNOWN_AGE_DAYS)
-//   risk          = FALLBACK_HAIRCUT when the multiple is a global fallback,
-//                   UNKNOWN_AGE_HAIRCUT when age is unknown,
-//                   MISSING_GROWTH_HAIRCUT when change_7d is missing,
-//                   floored at RISK_FLOOR — the price of what the snapshot
-//                   does not say. A row priced from its own live peers, with
-//                   a known age and a known 7-day change, carries risk 1.00.
-//   confidence    = 100 - 25 (fallback multiple) - 15 (unknown age)
+//   risk          = 1 - (1 - FALLBACK_HAIRCUT) * shrink, where shrink is the
+//                   share of the multiple borrowed from the global median
+//                   (SHRINK_K / (n + SHRINK_K)), then UNKNOWN_AGE_HAIRCUT
+//                   when age is unknown, MISSING_GROWTH_HAIRCUT when
+//                   change_7d is missing, floored at RISK_FLOOR — the price
+//                   of what the snapshot does not say. A row priced from many
+//                   of its own live peers, with a known age and a known
+//                   7-day change, carries risk ~1.00; one priced purely on
+//                   the global median carries the full 0.90 haircut.
+//   confidence    = 100 - round(25 * shrink) - 15 (unknown age)
 //                   - 10 (missing 7-day change): the share of the value
 //                   the snapshot actually supports, shown beside every row.
+//                   The multiple's penalty is proportional to how much of it
+//                   is borrowed, not a flat 25 for any thin category.
 //   implied       = max(1, round(tvl_usd * multiple(cat)
+//                   * growthMult * maturity * risk))
+//   implied range = max(1, round(tvl_usd * p25shrunk * growthMult
+//                   * maturity * risk)) .. max(1, round(tvl_usd * p75shrunk
 //                   * growthMult * maturity * risk))
 //
 // Why medians, not means: a few live tokens trade at absurd mcap/TVL ratios
@@ -45,9 +62,11 @@
 // a whole category's price. The median is the typical live protocol's ratio.
 // Why clamp: a category median above 1.0x TVL would claim a launch is worth
 // more than the value locked in the protocol, which no comparable supports.
-// Why the fallback: most watchlist categories (Risk Curators, Onchain Capital
+// Why shrink: most watchlist categories (Risk Curators, Onchain Capital
 // Allocator, ...) have too few live peers to price from, so they inherit the
-// market-wide typical multiple instead of an invented number.
+// market-wide typical multiple instead of an invented number — but a category
+// with 1 or 2 live peers still says something, and the shrink keeps what it
+// says instead of discarding it at an arbitrary threshold.
 //
 // Every constant lives in MODEL below and is printed in the dashboard, so the
 // judge can recompute any row from the snapshot. No protocol is ever
@@ -89,7 +108,7 @@ export interface ModelConstants {
   unknown_age_days: number;
   multiple_min: number;
   multiple_max: number;
-  min_sample: number;
+  shrink_k: number;
   fallback_haircut: number;
   unknown_age_haircut: number;
   missing_growth_haircut: number;
@@ -107,7 +126,7 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   multiple_min: 0.02,
   multiple_max: 1.0,
-  min_sample: 3,
+  shrink_k: 3,
   fallback_haircut: 0.9,
   unknown_age_haircut: 0.95,
   missing_growth_haircut: 0.97,
@@ -115,7 +134,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 200;
@@ -123,20 +142,30 @@ export const EARLY_ROWS = 200;
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
-/** One category's comparable multiple, as computed from this snapshot. */
+/** One category's comparable multiple, as computed from this snapshot.
+ * `multiple` is the effective multiple that prices rows: the category's own
+ * median shrunk toward the global median (see computeMultiples). `median` is
+ * the raw category median, null when the category has no live peer; `shrink`
+ * is the share of `multiple` borrowed from the global median (0 when the
+ * category is priced entirely on its own peers, 1 when purely on the global
+ * median). `fallback` is true only for a category with no live peer at all. */
 export interface CategoryMultiple {
   category: string;
   multiple: number;
+  median: number | null;
   sample: number;
   fallback: boolean;
   p25: number | null;
   p75: number | null;
+  shrink: number;
 }
 
 /** The full comparable-multiple table: per-category rows plus the global median. */
 export interface MultiplesTable {
   global_multiple: number;
   global_sample: number;
+  global_p25: number | null;
+  global_p75: number | null;
   rows: CategoryMultiple[];
 }
 
@@ -182,6 +211,8 @@ export interface BoardRow {
     risk_multiplier: number;
     confidence: number;
     age_days: number | null;
+    implied_low_usd: number;
+    implied_high_usd: number;
   };
   farm_steps: string[];
   farm_budget: FarmBudget;
@@ -200,6 +231,8 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   base_multiple: number;
   multiple_sample: number;
   multiple_fallback: boolean;
@@ -233,6 +266,8 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   global_multiple: number;
+  global_p25: number | null;
+  global_p75: number | null;
   multiples: CategoryMultiple[];
   rows: RadarRow[];
   live: LiveRow[];
@@ -289,10 +324,17 @@ function percentile(sorted: number[], q: number): number {
  * The comparable-multiple table for this snapshot, computed once per run.
  * Live-token protocols are the comparables: mcap_usd > 0 and tvl_usd > 0.
  * Exchange (CEX) tokens are left out — an exchange token's mcap/TVL says
- * nothing about a DeFi protocol's launch value. Categories are priced from
- * their own live peers when they have at least MIN_SAMPLE of them; otherwise
- * they inherit the global median, flagged as a fallback so the dashboard can
- * say so honestly. Every multiple is clamped to [MULTIPLE_MIN, MULTIPLE_MAX].
+ * nothing about a DeFi protocol's launch value. Every category's effective
+ * multiple is its own median shrunk toward the global median with weight
+ * SHRINK_K: a category with no live peer is priced purely on the global
+ * median (fallback), one with SHRINK_K peers half on its own median and half
+ * on the global one, and one with many peers almost entirely on its own.
+ * The shrink is the honest treatment of thin evidence: a category with 1 or
+ * 2 live peers still says something, and the table keeps what it says
+ * instead of discarding it at an arbitrary threshold. The raw median, the
+ * peer range (p25–p75) and the shrink weight stay visible beside the
+ * effective multiple, so the dashboard can say exactly how each category
+ * is priced. Every multiple is clamped to [MULTIPLE_MIN, MULTIPLE_MAX].
  */
 export function computeMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): MultiplesTable {
   const byCategory = new Map<string, number[]>();
@@ -309,6 +351,9 @@ export function computeMultiples(snapshot: Snapshot, model: ModelConstants = MOD
     else byCategory.set(key, [ratio]);
   }
   const global = all.length > 0 ? clamp(median(all), model.multiple_min, model.multiple_max) : model.multiple_min;
+  const sortedAll = [...all].sort((a, b) => a - b);
+  const globalP25 = all.length > 0 ? clamp(percentile(sortedAll, 0.25), model.multiple_min, model.multiple_max) : null;
+  const globalP75 = all.length > 0 ? clamp(percentile(sortedAll, 0.75), model.multiple_min, model.multiple_max) : null;
   // Every category the snapshot names gets a row, even one with no live peer:
   // the dashboard's multiples table must explain every board row's multiple.
   const categories = new Set<string>();
@@ -318,12 +363,25 @@ export function computeMultiples(snapshot: Snapshot, model: ModelConstants = MOD
     const sorted = [...peers].sort((a, b) => a - b);
     const p25 = sorted.length > 0 ? clamp(percentile(sorted, 0.25), model.multiple_min, model.multiple_max) : null;
     const p75 = sorted.length > 0 ? clamp(percentile(sorted, 0.75), model.multiple_min, model.multiple_max) : null;
-    if (peers.length >= model.min_sample) {
-      return { category, multiple: clamp(median(peers), model.multiple_min, model.multiple_max), sample: peers.length, fallback: false, p25, p75 };
-    }
-    return { category, multiple: global, sample: peers.length, fallback: true, p25, p75 };
+    const n = peers.length;
+    const shrink = model.shrink_k / (n + model.shrink_k);
+    const catMedian = n > 0 ? clamp(median(peers), model.multiple_min, model.multiple_max) : null;
+    // A convex blend of two clamped values stays in range; clamp anyway so
+    // the effective multiple can never escape [MULTIPLE_MIN, MULTIPLE_MAX].
+    const multiple =
+      n > 0 ? clamp((n * catMedian! + model.shrink_k * global) / (n + model.shrink_k), model.multiple_min, model.multiple_max) : global;
+    return {
+      category,
+      multiple,
+      median: catMedian,
+      sample: n,
+      fallback: n === 0,
+      p25,
+      p75,
+      shrink: Math.round(shrink * 1e4) / 1e4,
+    };
   });
-  return { global_multiple: global, global_sample: all.length, rows };
+  return { global_multiple: global, global_sample: all.length, global_p25: globalP25, global_p75: globalP75, rows };
 }
 
 /** The multiple a category is priced at, from a table computeMultiples built. */
@@ -331,14 +389,17 @@ export function multipleFor(category: string | null, table: MultiplesTable): Cat
   const key = category ?? 'Other';
   const found = table.rows.find((r) => r.category === key);
   if (found) return found;
-  return { category: key, multiple: table.global_multiple, sample: 0, fallback: true, p25: null, p75: null };
+  return { category: key, multiple: table.global_multiple, median: null, sample: 0, fallback: true, p25: null, p75: null, shrink: 1 };
 }
 
 export interface ScoredProtocol {
   implied: number;
+  impliedLow: number;
+  impliedHigh: number;
   multiple: number;
   multipleSample: number;
   multipleFallback: boolean;
+  shrink: number;
   growthPct: number;
   growthMult: number;
   maturityMult: number;
@@ -363,20 +424,36 @@ export function impliedValue(
   const maturityMult =
     model.maturity_floor + (clamp(ageForModel, 0, model.maturity_days) / model.maturity_days) * model.maturity_range;
   const priced = multipleFor(protocol.category, table);
-  // Risk haircut: the price of what the snapshot does not say — a fallback
-  // multiple, an unknown age, a missing 7-day change each discount the value.
-  let riskMult = 1;
-  if (priced.fallback) riskMult *= model.fallback_haircut;
+  // Shrinkage: the share of the multiple borrowed from the global median.
+  // The risk haircut and the confidence penalty are both proportional to it,
+  // so a thin category is discounted smoothly instead of at a cliff.
+  const shrink = model.shrink_k / (priced.sample + model.shrink_k);
+  let riskMult = 1 - (1 - model.fallback_haircut) * shrink;
   if (age === null) riskMult *= model.unknown_age_haircut;
   if (protocol.change_7d === null) riskMult *= model.missing_growth_haircut;
   riskMult = Math.max(model.risk_floor, riskMult);
-  const confidence = 100 - (priced.fallback ? 25 : 0) - (age === null ? 15 : 0) - (protocol.change_7d === null ? 10 : 0);
+  const confidence =
+    100 - Math.round(25 * shrink) - (age === null ? 15 : 0) - (protocol.change_7d === null ? 10 : 0);
   const implied = Math.max(1, Math.round(protocol.tvl_usd * priced.multiple * growthMult * maturityMult * riskMult));
+  // The implied-value range: the same shrink blend applied to the category's
+  // p25 and p75 peer ratios (toward the global p25 and p75), so the range is
+  // the spread the comparables actually support, not a guess.
+  const globalP25 = table.global_p25 ?? table.global_multiple;
+  const globalP75 = table.global_p75 ?? table.global_multiple;
+  const catP25 = priced.p25 ?? globalP25;
+  const catP75 = priced.p75 ?? globalP75;
+  const p25Shrunk = (priced.sample * catP25 + model.shrink_k * globalP25) / (priced.sample + model.shrink_k);
+  const p75Shrunk = (priced.sample * catP75 + model.shrink_k * globalP75) / (priced.sample + model.shrink_k);
+  const impliedLow = Math.max(1, Math.round(protocol.tvl_usd * p25Shrunk * growthMult * maturityMult * riskMult));
+  const impliedHigh = Math.max(1, Math.round(protocol.tvl_usd * p75Shrunk * growthMult * maturityMult * riskMult));
   return {
     implied,
+    impliedLow,
+    impliedHigh,
     multiple: priced.multiple,
     multipleSample: priced.sample,
     multipleFallback: priced.fallback,
+    shrink,
     growthPct,
     growthMult,
     maturityMult,
@@ -472,8 +549,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       risk_multiplier: round4(entry.s.riskMult),
       confidence: entry.s.confidence,
       age_days: entry.s.age,
+      implied_low_usd: entry.s.impliedLow,
+      implied_high_usd: entry.s.impliedHigh,
     },
-    farm_steps: farmSteps(entry.p, entry.s.age).map(stepText),
+    farm_steps: farmSteps(entry.p, entry.s.age, entry.s).map(stepText),
     farm_budget: farmBudget(entry.p, entry.s.age),
   }));
 }
@@ -642,24 +721,45 @@ function weeklyAction(family: FarmFamily, p: SnapshotProtocol): string {
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time.
- * The plan is derived from the protocol's own record (category family, chains,
- * TVL, age), never from a hand-written list of names. Steps 2 and 3 are the
- * family's own actions; steps 1, 5, 6 and 7 are the safety, governance, hold
- * and exit discipline every farm needs.
+ * A protocol's farm plan: seven base steps, each an action with a cost and a
+ * time, plus a risk step when the protocol's own record warns about it. The
+ * plan is derived from the protocol's own record (category family, chains,
+ * TVL, age, 7-day change, confidence), never from a hand-written list of
+ * names. Steps 2 and 3 are the family's own actions; steps 1, 5, 6 and 7 are
+ * the safety, governance, hold and exit discipline every farm needs. The risk
+ * step sits right after the safety step, before any capital moves: a TVL that
+ * fell more than 10% in 7 days means farm with half the capital and re-check
+ * weekly; a confidence under 70 means the multiple is mostly borrowed from
+ * the global median, so keep the farm small and verify the protocol first.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, scored?: ScoredProtocol): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const family = familyOf(p);
   const gas = capital >= 150 ? 8 : 4;
+  const riskSteps: FarmStep[] = [];
+  if (p.change_7d !== null && p.change_7d < -10) {
+    riskSteps.push({
+      text: `TVL fell ${Math.abs(p.change_7d).toFixed(1)}% in the last 7 days — farm with half the usual capital and re-check the 7-day change weekly before adding more.`,
+      cost: `about $${Math.round(capital / 2)} of capital to start`,
+      time: '5 minutes to check, weekly',
+    });
+  }
+  if (scored !== undefined && scored.confidence < 70) {
+    riskSteps.push({
+      text: `Confidence is ${scored.confidence} out of 100 — the multiple is mostly borrowed from the global median, so keep this farm small and verify the protocol on its own page before committing capital.`,
+      cost: 'no fee to check',
+      time: '10 minutes',
+    });
+  }
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
       cost: 'under $3 of gas for the first transaction',
       time: '5 minutes',
     },
+    ...riskSteps,
     {
       text: coreAction(family, p, capital, chain),
       cost: `$${capital} of capital and about $${gas} of gas`,
@@ -741,6 +841,8 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    implied_low_usd: row.model.implied_low_usd,
+    implied_high_usd: row.model.implied_high_usd,
     base_multiple: row.model.base_multiple,
     multiple_sample: row.model.multiple_sample,
     multiple_fallback: row.model.multiple_fallback,
@@ -769,6 +871,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size: early,
     live_size: live.length,
     global_multiple: round4(table.global_multiple),
+    // Full precision, not rounded: the dashboard recomputes the implied-value
+    // range from these, and a rounded one would drift from board.json.
+    global_p25: table.global_p25,
+    global_p75: table.global_p75,
     multiples: table.rows,
     rows: board.map(radarRow),
     live,

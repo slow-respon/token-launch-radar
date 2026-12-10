@@ -1,11 +1,12 @@
-// Token Radar dashboard (model radar-4). It reads window.RADAR (written beside
+// Token Radar dashboard (model radar-5). It reads window.RADAR (written beside
 // dashboard/ by main.ts) and renders the ranked board, a Top 10 spotlight, a
-// filterable sortable table, a per-protocol detail drawer with the model's own
-// inputs, confidence and risk, the protocol's farm plan and farm budget, a
-// two-protocol comparison, and the full methodology. No network:
-// every byte it shows is in data.js. The page recomputes each row's implied
-// value from the snapshot figures (impliedOf) and says whether it matches the
-// number board.json carries, so the page's code and the board's data are
+// best-value-per-dollar strip, a filterable sortable table, a per-protocol
+// detail drawer with the model's own inputs, confidence, risk and implied-value
+// range, the protocol's farm plan and farm budget, a two-protocol comparison,
+// and the full methodology. No network: every byte it shows is in data.js.
+// The page recomputes each row's implied value and its range from the
+// snapshot figures (impliedOf, impliedRangeOf) and says whether they match
+// the numbers board.json carries, so the page's code and the board's data are
 // visibly the same arithmetic.
 (function () {
   'use strict';
@@ -13,7 +14,7 @@
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null };
+  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, hiConf: false };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -35,22 +36,51 @@
   function fmtMult(n) { return (Math.round(n * 10000) / 10000).toFixed(2) + 'x'; }
 
   // The model in one function: comparable multiple x growth x maturity x risk.
-  // row.base_multiple is the category's median mcap/TVL (or the global median
-  // fallback) computed by lib/model.ts computeMultiples from this snapshot.
-  // Momentum is asymmetric (a falling TVL discounts harder than a rising one
-  // boosts) and the risk haircut prices what the snapshot does not say:
-  // a fallback multiple, an unknown age, a missing 7-day change.
-  function impliedOf(row, model) {
+  // row.base_multiple is the category's effective multiple — its own median
+  // shrunk toward the global median (shrink_k live peers' worth of weight on
+  // the global one) — computed by lib/model.ts computeMultiples from this
+  // snapshot. Momentum is asymmetric (a falling TVL discounts harder than a
+  // rising one boosts) and the risk haircut prices what the snapshot does not
+  // say: a multiple borrowed from the global median, an unknown age, a
+  // missing 7-day change. The haircut and the confidence penalty both scale
+  // with the borrowed share (shrink), so a thin category is discounted
+  // smoothly instead of at a cliff.
+  function modelFactors(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * (growth >= 0 ? model.momentum_up : model.momentum_down);
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    var risk = 1;
-    if (row.multiple_fallback) risk *= model.fallback_haircut;
+    var shrink = model.shrink_k / (row.multiple_sample + model.shrink_k);
+    var risk = 1 - (1 - model.fallback_haircut) * shrink;
     if (row.age_days === null || row.age_days === undefined) risk *= model.unknown_age_haircut;
     if (row.change_7d === null || row.change_7d === undefined) risk *= model.missing_growth_haircut;
     risk = Math.max(model.risk_floor, risk);
-    return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * growthMult * maturity * risk));
+    return { growthMult: growthMult, maturity: maturity, risk: risk, shrink: shrink };
+  }
+  function impliedOf(row, model) {
+    var f = modelFactors(row, model);
+    return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * f.growthMult * f.maturity * f.risk));
+  }
+  // The implied-value range: the same shrink blend applied to the category's
+  // p25 and p75 peer ratios (toward the global p25 and p75), so the range is
+  // the spread the comparables actually support. A category with no live
+  // peer is priced on the global p25/p75 outright.
+  function impliedRangeOf(row, model) {
+    var mult = multipleRowFor(row);
+    var n = row.multiple_sample;
+    var k = model.shrink_k;
+    var gP25 = DATA.global_p25 === null || DATA.global_p25 === undefined ? DATA.global_multiple : DATA.global_p25;
+    var gP75 = DATA.global_p75 === null || DATA.global_p75 === undefined ? DATA.global_multiple : DATA.global_p75;
+    var catP25 = mult && mult.p25 !== null && mult.p25 !== undefined ? mult.p25 : gP25;
+    var catP75 = mult && mult.p75 !== null && mult.p75 !== undefined ? mult.p75 : gP75;
+    var p25 = (n * catP25 + k * gP25) / (n + k);
+    var p75 = (n * catP75 + k * gP75) / (n + k);
+    var f = modelFactors(row, model);
+    var scale = f.growthMult * f.maturity * f.risk;
+    return {
+      low: Math.max(1, Math.round(row.tvl_usd * p25 * scale)),
+      high: Math.max(1, Math.round(row.tvl_usd * p75 * scale))
+    };
   }
 
   function el(tag, attrs) {
@@ -166,15 +196,25 @@
     var hold = holdDaysFor(p.age_days);
     var f = familyOf(p);
     var gas = capital >= 150 ? 8 : 4;
+    // Risk steps, right after the safety step and before any capital moves:
+    // a TVL that fell more than 10% in 7 days, or a confidence under 70.
+    var riskSteps = [];
+    if (p.change_7d !== null && p.change_7d !== undefined && p.change_7d < -10) {
+      riskSteps.push({ text: 'TVL fell ' + Math.abs(p.change_7d).toFixed(1) + '% in the last 7 days — farm with half the usual capital and re-check the 7-day change weekly before adding more.', cost: 'about $' + Math.round(capital / 2) + ' of capital to start', time: '5 minutes to check, weekly' });
+    }
+    if (p.confidence !== null && p.confidence !== undefined && p.confidence < 70) {
+      riskSteps.push({ text: 'Confidence is ' + p.confidence + ' out of 100 — the multiple is mostly borrowed from the global median, so keep this farm small and verify the protocol on its own page before committing capital.', cost: 'no fee to check', time: '10 minutes' });
+    }
     return [
-      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
+      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' }
+    ].concat(riskSteps, [
       { text: coreAction(f, p, capital, chain), cost: '$' + capital + ' of capital and about $' + gas + ' of gas', time: '15 minutes to set up' },
       { text: secondAction(f, p, capital, chain), cost: 'about $' + Math.max(2, Math.round(capital / 20)) + ' of gas', time: '10 minutes' },
       { text: weeklyAction(f, p), cost: 'about $2 of gas a week', time: '10 minutes a week' },
       { text: "Open the protocol's own points, governance or rewards page and vote or verify the position once, so the wallet is linked to its activity.", cost: 'no fee to check, about $1 of gas to vote', time: '10 minutes' },
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
       { text: 'Before you withdraw, check the points page and claim only from the link the protocol itself publishes, then write the wallet, dates and every transaction in a farm log.', cost: 'no fee to check, and never pay to claim', time: '15 minutes' }
-    ].map(stepText);
+    ]).map(stepText);
   }
 
   // ---- State from the hash: #p=<slug> opens a detail, #category=<name> filters ----
@@ -214,6 +254,7 @@
     var q = state.q.trim().toLowerCase();
     return DATA.rows.filter(function (r) {
       if (state.category !== 'all' && r.category !== state.category) return false;
+      if (state.hiConf && r.confidence < 75) return false;
       if (!q) return true;
       var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
       return hay.indexOf(q) >= 0;
@@ -275,12 +316,39 @@
     return el('section', { class: 'spot' },
       el('h2', { text: 'Spotlight — the Top 10 to farm first' }),
       el('div', { class: 'spot-grid' }, top10.map(function (r) {
+        var perDollar = r.farm_budget && r.farm_budget.total_usd > 0 ? r.implied_value_usd / r.farm_budget.total_usd : 0;
         return el('button', { class: 'spot-card', type: 'button', onclick: function () { openDetail(r.slug); } },
-          el('span', { class: 'rank', text: '#' + r.rank }),
+          el('span', { class: 'rank' + (r.rank <= 3 ? ' r' + r.rank : ''), text: '#' + r.rank }),
           el('span', { class: 'nm', text: r.name }),
           el('span', { class: 'cat', text: (r.category || 'Other') + ' · ' + fmtAge(r.age_days) }),
           el('span', { class: 'val', text: fmtUsd(r.implied_value_usd) }),
-          el('span', { class: 'tvl', text: 'TVL ' + fmtUsd(r.tvl_usd) + ' · ' + fmtMult(r.base_multiple) })
+          el('span', { class: 'tvl', text: 'TVL ' + fmtUsd(r.tvl_usd) + ' · ' + fmtMult(r.base_multiple) }),
+          el('span', { class: 'tvl', text: '≈ ' + fmtUsd(perDollar) + ' implied per $1 farmed' })
+        );
+      }))
+    );
+  }
+
+  // Best value per dollar farmed: the implied value a dollar of farm capital
+  // buys, so a small farm on a big-value protocol is not hidden behind the
+  // ranking by absolute implied value.
+  function bestValue() {
+    var best = DATA.rows.slice().sort(function (a, b) {
+      var av = a.farm_budget && a.farm_budget.total_usd > 0 ? a.implied_value_usd / a.farm_budget.total_usd : 0;
+      var bv = b.farm_budget && b.farm_budget.total_usd > 0 ? b.implied_value_usd / b.farm_budget.total_usd : 0;
+      return bv - av || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+    }).slice(0, 5);
+    return el('section', { class: 'bang' },
+      el('h2', { text: 'Best value per dollar farmed' }),
+      el('p', { class: 'sub', text: 'Implied value divided by the whole farm budget — where one dollar of farming buys the most implied value.' }),
+      el('div', { class: 'bang-list' }, best.map(function (r, i) {
+        var perDollar = r.farm_budget && r.farm_budget.total_usd > 0 ? r.implied_value_usd / r.farm_budget.total_usd : 0;
+        return el('button', { class: 'bang-row', type: 'button', onclick: function () { openDetail(r.slug); } },
+          el('span', { class: 'num bang-rank', text: String(i + 1) }),
+          el('span', { class: 'bang-name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: ' rank #' + r.rank + ' · ' + (r.category || 'Other') })),
+          el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) }),
+          el('span', { class: 'sub', text: 'farm ≈ $' + (r.farm_budget ? r.farm_budget.total_usd : 'n/a') }),
+          el('b', { class: 'num bang-val', text: fmtUsd(perDollar) + ' / $1' })
         );
       }))
     );
@@ -309,10 +377,13 @@
     select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
     var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
     var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
+    var hiConf = el('input', { type: 'checkbox', id: 'hi-conf', checked: state.hiConf ? 'checked' : null, 'aria-label': 'High confidence only' });
+    hiConf.addEventListener('change', function () { state.hiConf = hiConf.checked; render(); });
     return el('div', { class: 'controls' },
       el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
+      el('label', { class: 'check', for: 'hi-conf' }, hiConf, ' High confidence only (≥ 75)'),
       el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
     );
   }
@@ -332,7 +403,7 @@
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
         el('h2', { text: 'No protocol matches that filter' }),
         el('p', { text: 'Clear the search or pick another category to see the board again.' }),
-        el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; writeHash(); render(); } })
+        el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; state.hiConf = false; writeHash(); render(); } })
       ));
     }
     var max = Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1;
@@ -419,13 +490,16 @@
         ? el('span', { class: 'sub', text: 'no live peers' })
         : el('div', { class: 'range-bar', title: 'Peer mcap/TVL from ' + fmtMult(m.p25) + ' to ' + fmtMult(m.p75) },
           el('i', { style: 'left:' + (m.p25 * 100).toFixed(1) + '%;width:' + Math.max(2, (m.p75 - m.p25) * 100).toFixed(1) + '%' }),
-          el('b', { style: 'left:' + (m.multiple * 100).toFixed(1) + '%' }));
+          m.median === null || m.median === undefined ? null : el('b', { style: 'left:' + (m.median * 100).toFixed(1) + '%' }));
+      var source = m.fallback
+        ? 'global median — no live peers'
+        : 'category median · ' + Math.round((m.shrink || 0) * 100) + '% toward global';
       tbody.appendChild(el('tr', null,
         el('td', { text: m.category }),
         el('td', { class: 'num', text: fmtMult(m.multiple) }),
         el('td', { class: 'num', text: String(m.sample) }),
         el('td', null, range),
-        el('td', { class: 'sub', text: m.fallback ? 'global median fallback' : 'category median' })
+        el('td', { class: 'sub', text: source })
       ));
     });
     return el('div', { class: 'mult-wrap' },
@@ -449,11 +523,12 @@
       el('p', { class: 'sub', text: 'One function scores every row. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
         el('div', null, el('b', { text: 'implied = round( tvl_usd x multiple(category) x growthMult x maturityMult x riskMult )' })),
-        el('div', { text: 'multiple(category) = median(mcap / TVL) of live-token peers in the same category, clamped to [' + m.multiple_min + ', ' + m.multiple_max + ']; fewer than ' + m.min_sample + ' peers falls back to the global median ' + fmtMult(DATA.global_multiple) + '.' }),
+        el('div', { text: 'multiple(category) = (n x category median + ' + m.shrink_k + ' x global median) / (n + ' + m.shrink_k + '), clamped to [' + m.multiple_min + ', ' + m.multiple_max + '] — the category median shrunk toward the global median ' + fmtMult(DATA.global_multiple) + '. A category with no live peer is priced on the global median; with ' + m.shrink_k + ' peers, half on its own median and half on the global one.' }),
+        el('div', { text: 'implied range = the same shrink blend applied to the category p25 and p75 peer ratios (toward the global p25 ' + fmtMult(DATA.global_p25 === null || DATA.global_p25 === undefined ? DATA.global_multiple : DATA.global_p25) + ' and p75 ' + fmtMult(DATA.global_p75 === null || DATA.global_p75 === undefined ? DATA.global_multiple : DATA.global_p75) + '), so the range is the spread the comparables actually support.' }),
         el('div', { text: 'growthMult = 1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.momentum_up + ' when rising, x ' + m.momentum_down + ' when falling — momentum is asymmetric: a shrinking TVL discounts harder.' }),
         el('div', { text: 'maturityMult = ' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + '   (unknown age: ' + m.unknown_age_days + ' days)' }),
-        el('div', { text: 'riskMult = ' + m.fallback_haircut + ' when the multiple is a global fallback, x ' + m.unknown_age_haircut + ' when age is unknown, x ' + m.missing_growth_haircut + ' when the 7-day change is missing — floored at ' + m.risk_floor + '.' }),
-        el('div', { text: 'confidence = 100 - 25 (fallback multiple) - 15 (unknown age) - 10 (missing 7-day change).' })
+        el('div', { text: 'riskMult = 1 - (1 - ' + m.fallback_haircut + ') x shrink, where shrink = ' + m.shrink_k + ' / (n + ' + m.shrink_k + ') is the share of the multiple borrowed from the global median; then x ' + m.unknown_age_haircut + ' when age is unknown, x ' + m.missing_growth_haircut + ' when the 7-day change is missing — floored at ' + m.risk_floor + '.' }),
+        el('div', { text: 'confidence = 100 - round(25 x shrink) - 15 (unknown age) - 10 (missing 7-day change). The multiple’s penalty is proportional to how much of it is borrowed, not a flat 25 for any thin category.' })
       ),
       el('h3', { text: 'Comparable multiples by category' }),
       multiplesTable(),
@@ -462,12 +537,14 @@
         'A few live tokens trade at extreme mcap/TVL ratios; a mean would let one outlier price a whole category. The median is the typical live protocol. ',
         el('b', { text: 'Why the clamp. ' }),
         'Above 1.00x, a launch would be worth more than the value locked in the protocol — no comparable supports that. ',
+        el('b', { text: 'Why shrink. ' }),
+        'Most categories have too few live peers to price from on their own, and a hard cutoff would price a category with two peers exactly like one with none. The shrink keeps what a thin category’s peers say, weighted by how many of them there are, and the table shows the weight beside every multiple. ',
         el('b', { text: 'Floor and early rows. ' }),
         'The watchlist (TVL at or above $' + Math.round(DATA.floor_usd / 1e6) + 'M, no token on record, not a wrapped, staked or bridged product) is the floor; the early radar adds ' + DATA.early_size + ' pre-token protocols below it by TVL, held to the same rule — a bridge, a liquid-staking receipt or any other wrapped or staked product of a token that already trades is set aside, never ranked as a launch. ',
         el('b', { text: 'Live tokens. ' }),
         'Protocols whose token already trades are set aside with their market caps and never ranked — they are the comparables, not the candidates. “No token” always means “no token on record”. ',
         el('b', { text: 'Confidence and peer range. ' }),
-        'Every row carries a confidence score out of 100: a row priced from its own live peers, with a known age and a known 7-day change, scores 100; a fallback multiple costs 25, an unknown age 15, a missing 7-day change 10. The multiples table shows each category’s peer range (p25–p75) with the median marked, so the spread behind every multiple is visible.'
+        'Every row carries a confidence score out of 100: a row priced from many of its own live peers, with a known age and a known 7-day change, scores near 100; the multiple’s penalty is round(25 x shrink) — the share of the multiple borrowed from the global median — an unknown age costs 15, a missing 7-day change 10. The multiples table shows each category’s peer range (p25–p75) with the raw median marked, so the spread behind every multiple is visible.'
       )
     );
   }
@@ -499,6 +576,7 @@
       if (other) {
         var cmpRows = [
           ['Implied value', fmtUsd(row.implied_value_usd), fmtUsd(other.implied_value_usd)],
+          ['Implied range', fmtUsd(row.implied_low_usd) + ' – ' + fmtUsd(row.implied_high_usd), fmtUsd(other.implied_low_usd) + ' – ' + fmtUsd(other.implied_high_usd)],
           ['TVL', fmtUsd(row.tvl_usd), fmtUsd(other.tvl_usd)],
           ['Category multiple', fmtMult(row.base_multiple), fmtMult(other.base_multiple)],
           ['7-day change', fmtPct(row.change_7d), fmtPct(other.change_7d)],
@@ -533,7 +611,10 @@
     dialog.textContent = '';
     var steps = farmSteps(row);
     var recomputed = impliedOf(row, DATA.model);
+    var range = impliedRangeOf(row, DATA.model);
     var mult = multipleRowFor(row);
+    var shrinkPct = Math.round(modelFactors(row, DATA.model).shrink * 100);
+    var rangeOk = Math.abs(range.low - row.implied_low_usd) <= 1 && Math.abs(range.high - row.implied_high_usd) <= 1;
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
         el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size }),
@@ -547,19 +628,20 @@
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Category multiple (' + (row.category || 'Other') + ')' }), el('b', { class: 'num', text: fmtMult(row.base_multiple) })),
-        el('div', null, el('span', { text: 'Comparable peers' }), el('b', { class: 'num', text: mult ? (mult.sample + (mult.fallback ? ' — global fallback' : ' live peers')) : String(row.multiple_sample) })),
+        el('div', null, el('span', { text: 'Comparable peers' }), el('b', { class: 'num', text: mult ? (mult.sample + (mult.fallback ? ' — priced on the global median' : (mult.sample === 1 ? ' live peer · ' : ' live peers · ') + shrinkPct + '% toward global')) : String(row.multiple_sample) })),
         el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
         el('div', null, el('span', { text: 'Risk multiplier' }), el('b', { class: 'num', text: String(row.risk_multiplier) })),
         el('div', null, el('span', { text: 'Confidence' }), el('b', { class: 'num', text: row.confidence + ' / 100' })),
-        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
+        el('div', null, el('span', { text: 'Implied range (p25–p75 peers)' }), el('b', { class: 'num', text: fmtUsd(row.implied_low_usd) + ' – ' + fmtUsd(row.implied_high_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the page recomputes this row as ' + fmtUsd(recomputed) + (Math.abs(recomputed - row.implied_value_usd) <= 1 ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price, and not a prediction that a token launches.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the page recomputes this row as ' + fmtUsd(recomputed) + ' (range ' + fmtUsd(range.low) + ' – ' + fmtUsd(range.high) + ')' + (Math.abs(recomputed - row.implied_value_usd) <= 1 && rangeOk ? ', the same numbers board.json carries.' : ', which differ from the board: the data would be stale.') + ' This is an estimate, not a price, and not a prediction that a token launches.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Farm plan — 7 steps' }),
+      el('h3', { text: 'Farm plan — ' + steps.length + ' steps' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -596,6 +678,7 @@
     shell.appendChild(lede());
     if (state.tab === 'pre-token') {
       shell.appendChild(spotlight());
+      shell.appendChild(bestValue());
       shell.appendChild(catChips());
     }
     shell.appendChild(controls());
